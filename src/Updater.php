@@ -48,6 +48,13 @@ class Updater {
 	private ?array $github_response = null;
 
 	/**
+	 * API URL of the release asset to download (not the source zipball)
+	 *
+	 * @var string|null
+	 */
+	private ?string $asset_download_url = null;
+
+	/**
 	 * GitHub username
 	 *
 	 * @var string
@@ -200,7 +207,7 @@ class Updater {
 	 */
 	public function init(): void {
 		add_filter( 'pre_set_site_transient_update_plugins', [ $this, 'modify_transient' ], 10, 1 );
-		add_filter( 'http_request_args', [ $this, 'set_header_token' ], 10, 2 );
+		add_filter( 'upgrader_pre_download', [ $this, 'download_package' ], 10, 4 );
 		add_filter( 'plugins_api', [ $this, 'plugin_popup' ], 10, 3 );
 		add_filter( 'upgrader_post_install', [ $this, 'after_install' ], 10, 3 );
 	}
@@ -224,12 +231,13 @@ class Updater {
 
 		$github_version  = $this->normalize_version( $this->github_response['tag_name'] ?? '0' );
 		$current_version = $transient->checked[ $this->basename ] ?? '0';
+		$package_url     = $this->github_response['package_url'] ?? '';
 
-		if ( version_compare( $github_version, $current_version, 'gt' ) ) {
+		if ( ! empty( $package_url ) && version_compare( $github_version, $current_version, 'gt' ) ) {
 			$plugin = [
 				'url'         => $this->plugin_data['PluginURI'] ?? '',
 				'slug'        => current( explode( '/', $this->basename ) ),
-				'package'     => $this->github_response['zipball_url'] ?? '',
+				'package'     => $package_url,
 				'new_version' => $github_version,
 			];
 
@@ -294,7 +302,7 @@ class Updater {
 					'Description' => $this->plugin_data['Description'] ?? '',
 					'Updates'     => $this->github_response['body'] ?? '',
 				],
-				'download_link'     => $this->github_response['zipball_url'] ?? '',
+				'download_link'     => $this->github_response['package_url'] ?? '',
 			];
 
 			return (object) $plugin;
@@ -327,26 +335,97 @@ class Updater {
 	}
 
 	/**
-	 * Set GitHub authentication token in request headers
+	 * Downloads the release asset for our plugin's package URL.
 	 *
-	 * @param array<string, mixed> $parsed_args HTTP request arguments.
-	 * @param string               $url         The request URL.
+	 * Hooked on `upgrader_pre_download` so we can authenticate the request to
+	 * the GitHub API with the `GITHUB_UPDATER_TOKEN` header (required to reach
+	 * private repositories and to receive the raw asset instead of its JSON
+	 * metadata), without ever forwarding that token to the signed storage URL
+	 * GitHub redirects the download to.
 	 *
-	 * @return array<string, mixed> Modified request arguments.
+	 * @param false|\WP_Error|string $reply      Response to short-circuit with, or false to let WordPress download it.
+	 * @param string                 $package    The package URL being downloaded.
+	 * @param object                 $upgrader   The WP_Upgrader instance.
+	 * @param array<string, mixed>   $hook_extra Extra arguments passed to the filter.
+	 *
+	 * @return false|\WP_Error|string Path to the downloaded file, false to defer to WordPress, or a WP_Error.
 	 */
-	public function set_header_token( array $parsed_args, string $url ): array {
-		$parsed_url = wp_parse_url( $url );
-
-		if ( 'api.github.com' === ( $parsed_url['host'] ?? '' ) && isset( $parsed_url['query'] ) ) {
-			parse_str( $parsed_url['query'], $query );
-
-			if ( isset( $query['access_token'] ) ) {
-				$parsed_args['headers']['Authorization'] = 'token ' . $query['access_token'];
-				$this->active                            = is_plugin_active( $this->basename );
-			}
+	public function download_package( $reply, string $package, $upgrader, array $hook_extra = [] ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed
+		if ( empty( $this->asset_download_url ) || $package !== $this->asset_download_url ) {
+			return $reply;
 		}
 
-		return $parsed_args;
+		$this->active = is_plugin_active( $this->basename );
+
+		$headers = [ 'Accept' => 'application/octet-stream' ];
+
+		if ( ! empty( $this->github_token ) ) {
+			$headers['Authorization'] = 'token ' . $this->github_token;
+		}
+
+		$response = wp_remote_get(
+			$package,
+			[
+				'headers'     => $headers,
+				'timeout'     => 300,
+				'redirection' => 0,
+				'sslverify'   => true,
+			]
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$status = wp_remote_retrieve_response_code( $response );
+
+		if ( in_array( $status, [ 301, 302, 303, 307, 308 ], true ) ) {
+			$redirect_url = wp_remote_retrieve_header( $response, 'location' );
+
+			if ( empty( $redirect_url ) ) {
+				return new \WP_Error( 'github_updater_no_redirect', 'GitHub did not return a download location for the release asset.' );
+			}
+
+			// The redirect points to a signed storage URL (not github.com): never forward the GitHub token there.
+			$response = wp_remote_get(
+				$redirect_url,
+				[
+					'timeout'     => 300,
+					'redirection' => 5,
+					'sslverify'   => true,
+				]
+			);
+
+			if ( is_wp_error( $response ) ) {
+				return $response;
+			}
+
+			$status = wp_remote_retrieve_response_code( $response );
+		}
+
+		if ( 200 !== $status ) {
+			return new \WP_Error( 'github_updater_download_failed', sprintf( 'Failed to download the release asset (HTTP %d).', $status ) );
+		}
+
+		$body = wp_remote_retrieve_body( $response );
+
+		if ( empty( $body ) ) {
+			return new \WP_Error( 'github_updater_empty_package', 'The downloaded release asset was empty.' );
+		}
+
+		$tmp_file = wp_tempnam( $this->github_repository . '.zip' );
+
+		if ( ! $tmp_file ) {
+			return new \WP_Error( 'github_updater_tmp_file', 'Could not create a temporary file for the release asset.' );
+		}
+
+		$written = file_put_contents( $tmp_file, $body ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+
+		if ( false === $written ) {
+			return new \WP_Error( 'github_updater_write_failed', 'Could not write the release asset to disk.' );
+		}
+
+		return $tmp_file;
 	}
 
 	/**
@@ -361,17 +440,18 @@ class Updater {
 
 		$args = [
 			'method'      => 'GET',
-			'timeout'     => 5,
+			'timeout'     => 10,
 			'redirection' => 5,
-			'httpversion' => '1.0',
+			'httpversion' => '1.1',
 			'sslverify'   => true,
+			'headers'     => [
+				'Accept' => 'application/vnd.github+json',
+			],
 		];
 
 		// Add authorization header if token is provided.
 		if ( ! empty( $this->github_token ) ) {
-			$args['headers'] = [
-				'Authorization' => 'token ' . $this->github_token,
-			];
+			$args['headers']['Authorization'] = 'token ' . $this->github_token;
 		}
 
 		$request_uri = sprintf( $this->request_uri_pattern, $this->github_username, $this->github_repository );
@@ -388,12 +468,44 @@ class Updater {
 			$response = current( $response );
 		}
 
-		// Add access token to zipball URL for private repositories.
-		if ( ! empty( $this->github_token ) && isset( $response['zipball_url'] ) ) {
-			$response['zipball_url'] = add_query_arg( 'access_token', $this->github_token, $response['zipball_url'] );
+		if ( ! is_array( $response ) ) {
+			$response = [];
 		}
 
-		$this->github_response = is_array( $response ) ? $response : [];
+		// Use the zip asset attached to the release, never the auto-generated
+		// source zipball (it has no vendor/ directory and will not run).
+		$this->asset_download_url = $this->find_release_asset_url( $response );
+
+		if ( null !== $this->asset_download_url ) {
+			$response['package_url'] = $this->asset_download_url;
+		}
+
+		$this->github_response = $response;
+	}
+
+	/**
+	 * Finds the API URL of the first .zip asset attached to a release.
+	 *
+	 * @param array<string, mixed> $release The release data from the GitHub API.
+	 *
+	 * @return string|null The asset's API URL, or null when no zip asset is attached.
+	 */
+	private function find_release_asset_url( array $release ): ?string {
+		if ( empty( $release['assets'] ) || ! is_array( $release['assets'] ) ) {
+			return null;
+		}
+
+		foreach ( $release['assets'] as $asset ) {
+			if ( ! is_array( $asset ) || empty( $asset['name'] ) || empty( $asset['url'] ) ) {
+				continue;
+			}
+
+			if ( 1 === preg_match( '/\.zip$/i', (string) $asset['name'] ) ) {
+				return (string) $asset['url'];
+			}
+		}
+
+		return null;
 	}
 
 	/**
