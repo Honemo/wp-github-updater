@@ -11,7 +11,7 @@ A modern PHP library to automatically update WordPress plugins from public or pr
 - 🔒 **Secure**: Multiple token sources support (wp-config, environment variables, WP options)
 - 🏷️ **Flexible**: Support for tags with or without `v` prefix (v1.0.0 or 1.0.0)
 - 🎯 **Modern**: Strict PHP 8 typing, complete PHPDoc, fully tested
-- ✅ **Tested**: Complete PHPUnit test suite with 15 tests
+- ✅ **Tested**: Complete PHPUnit test suite with 19 tests
 - 📦 **Zero config**: Works directly with public repositories, no token needed
 - 🔐 **Private repos**: Full support with GitHub authentication
 - 🌐 **URL parsing**: Accepts multiple GitHub URL formats (HTTPS, Git, SSH)
