@@ -207,7 +207,7 @@ class Updater {
 	 */
 	public function init(): void {
 		add_filter( 'pre_set_site_transient_update_plugins', [ $this, 'modify_transient' ], 10, 1 );
-		add_filter( 'upgrader_pre_download', [ $this, 'download_package' ], 10, 4 );
+		add_filter( 'upgrader_pre_download', [ $this, 'download_package' ], 10, 2 );
 		add_filter( 'plugins_api', [ $this, 'plugin_popup' ], 10, 3 );
 		add_filter( 'upgrader_post_install', [ $this, 'after_install' ], 10, 3 );
 	}
@@ -343,19 +343,30 @@ class Updater {
 	 * metadata), without ever forwarding that token to the signed storage URL
 	 * GitHub redirects the download to.
 	 *
-	 * @param false|\WP_Error|string $reply      Response to short-circuit with, or false to let WordPress download it.
-	 * @param string                 $package    The package URL being downloaded.
-	 * @param object                 $upgrader   The WP_Upgrader instance.
-	 * @param array<string, mixed>   $hook_extra Extra arguments passed to the filter.
+	 * Matches the package URL by shape (this instance's own repository) rather
+	 * than against a cached `asset_download_url`: WordPress constructs a fresh
+	 * Updater for the request that actually downloads an update (e.g. the
+	 * Plugins list "bulk update" action reads the already-stored transient and
+	 * never calls `fetch_github_repos()` first), so that field is often still
+	 * null here.
+	 *
+	 * @param false|\WP_Error|string $reply   Response to short-circuit with, or false to let WordPress download it.
+	 * @param string                 $package The package URL being downloaded.
 	 *
 	 * @return false|\WP_Error|string Path to the downloaded file, false to defer to WordPress, or a WP_Error.
 	 */
-	public function download_package( $reply, string $package, $upgrader, array $hook_extra = [] ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed
-		if ( empty( $this->asset_download_url ) || $package !== $this->asset_download_url ) {
+	public function download_package( $reply, string $package ) {
+		if ( ! $this->is_own_asset_url( $package ) ) {
 			return $reply;
 		}
 
 		$this->active = is_plugin_active( $this->basename );
+
+		$tmp_file = wp_tempnam( $this->github_repository . '.zip' );
+
+		if ( ! $tmp_file ) {
+			return new \WP_Error( 'github_updater_tmp_file', 'Could not create a temporary file for the release asset.' );
+		}
 
 		$headers = [ 'Accept' => 'application/octet-stream' ];
 
@@ -363,13 +374,18 @@ class Updater {
 			$headers['Authorization'] = 'token ' . $this->github_token;
 		}
 
-		$response = wp_remote_get(
+		// Stream straight to disk (never buffer the whole zip in memory), and
+		// do not auto-follow the redirect: it would carry our Authorization
+		// header to whatever host GitHub points us at next.
+		$response = wp_safe_remote_get(
 			$package,
 			[
 				'headers'     => $headers,
 				'timeout'     => 300,
 				'redirection' => 0,
 				'sslverify'   => true,
+				'stream'      => true,
+				'filename'    => $tmp_file,
 			]
 		);
 
@@ -383,49 +399,43 @@ class Updater {
 			$redirect_url = wp_remote_retrieve_header( $response, 'location' );
 
 			if ( empty( $redirect_url ) ) {
+				wp_delete_file( $tmp_file );
 				return new \WP_Error( 'github_updater_no_redirect', 'GitHub did not return a download location for the release asset.' );
 			}
 
-			// The redirect points to a signed storage URL (not github.com): never forward the GitHub token there.
-			$response = wp_remote_get(
-				$redirect_url,
-				[
-					'timeout'     => 300,
-					'redirection' => 5,
-					'sslverify'   => true,
-				]
-			);
-
-			if ( is_wp_error( $response ) ) {
-				return $response;
-			}
-
-			$status = wp_remote_retrieve_response_code( $response );
+			// The redirect points to a signed storage URL (not github.com):
+			// never forward the GitHub token there. download_url() makes a
+			// plain, unauthenticated, streamed request of its own.
+			wp_delete_file( $tmp_file );
+			return download_url( $redirect_url, 300 );
 		}
 
 		if ( 200 !== $status ) {
+			wp_delete_file( $tmp_file );
 			return new \WP_Error( 'github_updater_download_failed', sprintf( 'Failed to download the release asset (HTTP %d).', $status ) );
 		}
 
-		$body = wp_remote_retrieve_body( $response );
-
-		if ( empty( $body ) ) {
-			return new \WP_Error( 'github_updater_empty_package', 'The downloaded release asset was empty.' );
-		}
-
-		$tmp_file = wp_tempnam( $this->github_repository . '.zip' );
-
-		if ( ! $tmp_file ) {
-			return new \WP_Error( 'github_updater_tmp_file', 'Could not create a temporary file for the release asset.' );
-		}
-
-		$written = file_put_contents( $tmp_file, $body ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-
-		if ( false === $written ) {
-			return new \WP_Error( 'github_updater_write_failed', 'Could not write the release asset to disk.' );
-		}
-
 		return $tmp_file;
+	}
+
+	/**
+	 * Whether a package URL is this instance's own release asset.
+	 *
+	 * Matched structurally (API host, repository, numeric asset id) so it
+	 * works even when `fetch_github_repos()` has not run in this request.
+	 *
+	 * @param string $package The package URL to check.
+	 *
+	 * @return bool
+	 */
+	private function is_own_asset_url( string $package ): bool {
+		$pattern = sprintf(
+			'#^https://api\.github\.com/repos/%s/%s/releases/assets/\d+$#',
+			preg_quote( $this->github_username, '#' ),
+			preg_quote( $this->github_repository, '#' )
+		);
+
+		return 1 === preg_match( $pattern, $package );
 	}
 
 	/**

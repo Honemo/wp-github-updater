@@ -530,36 +530,36 @@ class UpdaterTest extends TestCase {
 
 	/**
 	 * Test download_package authenticates the API request, follows the redirect
-	 * without the token, and writes the asset to a temporary file.
+	 * without the token, via download_url(), and never buffers the body itself.
+	 *
+	 * Deliberately does NOT call fetch_github_repos() or seed asset_download_url
+	 * first: WordPress builds a fresh Updater for the request that actually
+	 * downloads an update (e.g. the Plugins list bulk "Update" action reads the
+	 * already-stored transient directly), so matching must work from the
+	 * package URL alone.
 	 */
 	public function test_download_package_downloads_asset_without_forwarding_token_on_redirect(): void {
-		$asset_url    = 'https://api.github.com/repos/test/repo/releases/assets/2';
+		$asset_url    = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
 		$redirect_url = 'https://objects.githubusercontent.com/signed/path?X-Amz-Signature=abc';
-		$body         = 'PK...zip-bytes...';
+		$final_path   = '/tmp/ghu-final.zip';
+
+		$tmp_path = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
 
 		$calls = [];
-
-		Functions\expect( 'wp_remote_get' )
-			->twice()
+		Functions\expect( 'wp_safe_remote_get' )
+			->once()
 			->andReturnUsing(
-				function ( $url, $args ) use ( &$calls, $asset_url, $redirect_url, $body ) {
+				function ( $url, $args ) use ( &$calls ) {
 					$calls[] = [
 						'url'     => $url,
 						'headers' => $args['headers'] ?? [],
 					];
 
-					if ( $url === $asset_url ) {
-						return [
-							'response' => [ 'code' => 302 ],
-							'headers'  => [ 'location' => $redirect_url ],
-							'body'     => '',
-						];
-					}
-
 					return [
-						'response' => [ 'code' => 200 ],
-						'headers'  => [],
-						'body'     => $body,
+						'response' => [ 'code' => 302 ],
+						'headers'  => [ 'location' => 'https://objects.githubusercontent.com/signed/path?X-Amz-Signature=abc' ],
 					];
 				}
 			);
@@ -575,14 +575,11 @@ class UpdaterTest extends TestCase {
 				return $response['headers'][ $header ] ?? '';
 			}
 		);
-		Functions\when( 'wp_remote_retrieve_body' )->alias(
-			function ( $response ) {
-				return $response['body'];
-			}
-		);
 
-		$tmp_path = tempnam( sys_get_temp_dir(), 'ghu_test_' );
-		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\expect( 'download_url' )
+			->once()
+			->with( $redirect_url, 300 )
+			->andReturn( $final_path );
 
 		$updater = new Updater(
 			'/path/to/plugin.php',
@@ -590,44 +587,47 @@ class UpdaterTest extends TestCase {
 			'test-token'
 		);
 
-		// Make the updater aware of the asset URL, as fetch_github_repos() would.
-		$reflection = new ReflectionClass( $updater );
-		$property   = $reflection->getProperty( 'asset_download_url' );
-		$property->setAccessible( true );
-		$property->setValue( $updater, $asset_url );
+		$result = $updater->download_package( false, $asset_url );
 
-		$result = $updater->download_package( false, $asset_url, (object) [] );
+		$this->assertSame( $final_path, $result );
+		$this->assertFileDoesNotExist( $tmp_path, 'the pre-redirect temp file is cleaned up once download_url() takes over' );
 
-		$this->assertSame( $tmp_path, $result );
-		$this->assertSame( $body, file_get_contents( $tmp_path ) );
-
-		// First call (to the GitHub API) carries the auth header and asks for the raw asset.
+		// The authenticated request carries the token and asks for the raw asset.
 		$this->assertSame( $asset_url, $calls[0]['url'] );
 		$this->assertSame( 'token test-token', $calls[0]['headers']['Authorization'] );
 		$this->assertSame( 'application/octet-stream', $calls[0]['headers']['Accept'] );
-
-		// Second call (the redirected storage host) never receives the token.
-		$this->assertSame( $redirect_url, $calls[1]['url'] );
-		$this->assertArrayNotHasKey( 'Authorization', $calls[1]['headers'] );
-
-		unlink( $tmp_path );
 	}
 
 	/**
-	 * Test download_package returns a WP_Error when the final download fails.
+	 * Test download_package ignores a package it does not recognize even
+	 * before any state has been populated (no reflection seeding here either).
+	 */
+	public function test_download_package_ignores_unrelated_package_without_prior_state(): void {
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo',
+			'test-token'
+		);
+
+		$result = $updater->download_package( false, 'https://downloads.wordpress.org/plugin/akismet.zip' );
+
+		$this->assertFalse( $result, 'must defer to WordPress for a package that is not this repository\'s own asset' );
+	}
+
+	/**
+	 * Test download_package returns a WP_Error when the final download fails,
+	 * without ever contacting a redirect target.
 	 */
 	public function test_download_package_returns_error_on_failed_status(): void {
-		$asset_url = 'https://api.github.com/repos/test/repo/releases/assets/2';
+		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
 
-		Functions\expect( 'wp_remote_get' )
+		$tmp_path = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
+
+		Functions\expect( 'wp_safe_remote_get' )
 			->once()
-			->andReturn(
-				[
-					'response' => [ 'code' => 404 ],
-					'headers'  => [],
-					'body'     => '',
-				]
-			);
+			->andReturn( [ 'response' => [ 'code' => 404 ] ] );
 
 		Functions\when( 'is_wp_error' )->justReturn( false );
 		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
@@ -641,13 +641,35 @@ class UpdaterTest extends TestCase {
 			'https://github.com/testuser/test-repo'
 		);
 
-		$reflection = new ReflectionClass( $updater );
-		$property   = $reflection->getProperty( 'asset_download_url' );
-		$property->setAccessible( true );
-		$property->setValue( $updater, $asset_url );
-
-		$result = $updater->download_package( false, $asset_url, (object) [] );
+		$result = $updater->download_package( false, $asset_url );
 
 		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertFileDoesNotExist( $tmp_path );
+	}
+
+	/**
+	 * Test download_package returns the underlying WP_Error without retrying
+	 * when the initial request itself fails (DNS, TLS, timeout, ...).
+	 */
+	public function test_download_package_returns_error_from_failed_request(): void {
+		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
+		$wp_error  = new \WP_Error( 'http_request_failed', 'Could not resolve host' );
+
+		Functions\when( 'wp_tempnam' )->justReturn( tempnam( sys_get_temp_dir(), 'ghu_test_' ) );
+		Functions\expect( 'wp_safe_remote_get' )->once()->andReturn( $wp_error );
+		Functions\when( 'is_wp_error' )->alias(
+			function ( $thing ) {
+				return $thing instanceof \WP_Error;
+			}
+		);
+
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo'
+		);
+
+		$result = $updater->download_package( false, $asset_url );
+
+		$this->assertSame( $wp_error, $result );
 	}
 }
