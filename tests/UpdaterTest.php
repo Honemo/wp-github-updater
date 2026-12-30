@@ -654,8 +654,10 @@ class UpdaterTest extends TestCase {
 	public function test_download_package_returns_error_from_failed_request(): void {
 		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
 		$wp_error  = new \WP_Error( 'http_request_failed', 'Could not resolve host' );
+		$tmp_path  = tempnam( sys_get_temp_dir(), 'ghu_test_' );
 
-		Functions\when( 'wp_tempnam' )->justReturn( tempnam( sys_get_temp_dir(), 'ghu_test_' ) );
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
 		Functions\expect( 'wp_safe_remote_get' )->once()->andReturn( $wp_error );
 		Functions\when( 'is_wp_error' )->alias(
 			function ( $thing ) {
@@ -671,5 +673,40 @@ class UpdaterTest extends TestCase {
 		$result = $updater->download_package( false, $asset_url );
 
 		$this->assertSame( $wp_error, $result );
+		$this->assertFileDoesNotExist( $tmp_path );
+	}
+
+	/**
+	 * Test download_package returns the temp file path when GitHub streams
+	 * the asset directly (200) instead of redirecting to storage.
+	 */
+	public function test_download_package_returns_tmp_file_on_direct_200_response(): void {
+		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
+		$tmp_path  = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
+
+		Functions\expect( 'wp_safe_remote_get' )
+			->once()
+			->andReturn( [ 'response' => [ 'code' => 200 ] ] );
+
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
+			function ( $response ) {
+				return $response['response']['code'];
+			}
+		);
+
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo'
+		);
+
+		$result = $updater->download_package( false, $asset_url );
+
+		$this->assertSame( $tmp_path, $result );
+
+		unlink( $tmp_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- test cleanup, not plugin runtime code.
 	}
 }

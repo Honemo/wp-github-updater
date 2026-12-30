@@ -11,7 +11,7 @@ A modern PHP library to automatically update WordPress plugins from public or pr
 - 🔒 **Secure**: Multiple token sources support (wp-config, environment variables, WP options)
 - 🏷️ **Flexible**: Support for tags with or without `v` prefix (v1.0.0 or 1.0.0)
 - 🎯 **Modern**: Strict PHP 8 typing, complete PHPDoc, fully tested
-- ✅ **Tested**: Complete PHPUnit test suite with 19 tests
+- ✅ **Tested**: Complete PHPUnit test suite with 20 tests
 - 📦 **Zero config**: Works directly with public repositories, no token needed
 - 🔐 **Private repos**: Full support with GitHub authentication
 - 🌐 **URL parsing**: Accepts multiple GitHub URL formats (HTTPS, Git, SSH)
@@ -215,13 +215,16 @@ If you prefer to create releases manually:
    git push origin v1.0.0
    ```
 
-2. Create a release on GitHub:
+2. Build a distributable ZIP of the plugin (with `vendor/` if you use Composer, excluding dev-only files).
+
+3. Create a release on GitHub:
    - Go to "Releases" → "Create a new release"
    - Select the tag
    - Add release notes
+   - **Attach the ZIP file built in step 2 as a release asset** — this library downloads the attached `.zip` asset, not GitHub's auto-generated source archive. A release with no `.zip` asset attached is never offered as an update.
    - Publish the release
 
-3. The version in your main file must match:
+4. The version in your main file must match:
    ```php
    /**
     * Version: 1.0.0

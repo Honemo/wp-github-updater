@@ -390,6 +390,7 @@ class Updater {
 		);
 
 		if ( is_wp_error( $response ) ) {
+			wp_delete_file( $tmp_file );
 			return $response;
 		}
 
