@@ -9,7 +9,6 @@ use Brain\Monkey\Functions;
 use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
-use ReflectionMethod;
 
 /**
  * Test case for Updater class
@@ -39,7 +38,6 @@ class UpdaterTest extends TestCase {
 		Functions\when( 'get_option' )->justReturn( '' );
 		Functions\when( 'add_filter' )->justReturn( true );
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'add_query_arg' )->returnArg( 3 );
 	}
 
 	/**
@@ -48,6 +46,36 @@ class UpdaterTest extends TestCase {
 	protected function tearDown(): void {
 		Monkey\tearDown();
 		parent::tearDown();
+	}
+
+	/**
+	 * Builds a fake GitHub "releases" API response with one zip asset attached.
+	 *
+	 * @param array<string, mixed> $overrides Fields to override on the release.
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	private function release_fixture( array $overrides = [] ): array {
+		$release = array_merge(
+			[
+				'tag_name'     => 'v1.0.0',
+				'body'         => 'Release notes',
+				'published_at' => '2026-01-01',
+				'assets'       => [
+					[
+						'name' => 'plugin-source.tar.gz',
+						'url'  => 'https://api.github.com/repos/test/repo/releases/assets/1',
+					],
+					[
+						'name' => 'test-repo.zip',
+						'url'  => 'https://api.github.com/repos/test/repo/releases/assets/2',
+					],
+				],
+			],
+			$overrides
+		);
+
+		return [ $release ];
 	}
 
 	/**
@@ -205,10 +233,10 @@ class UpdaterTest extends TestCase {
 		Functions\when( 'get_option' )->justReturn( '' );
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 
-		$filter_count = 0;
+		$hooks = [];
 		Functions\when( 'add_filter' )->alias(
-			function () use ( &$filter_count ) {
-				++$filter_count;
+			function ( $hook ) use ( &$hooks ) {
+				$hooks[] = $hook;
 				return true;
 			}
 		);
@@ -220,8 +248,15 @@ class UpdaterTest extends TestCase {
 
 		$updater->init();
 
-		// Should have called add_filter 4 times.
-		$this->assertSame( 4, $filter_count );
+		$this->assertSame(
+			[
+				'pre_set_site_transient_update_plugins',
+				'upgrader_pre_download',
+				'plugins_api',
+				'upgrader_post_install',
+			],
+			$hooks
+		);
 	}
 
 	/**
@@ -265,18 +300,7 @@ class UpdaterTest extends TestCase {
 	public function test_modify_transient_no_update_available(): void {
 		Functions\expect( 'wp_remote_get' )
 			->once()
-			->andReturn(
-				[
-					'body' => json_encode(
-						[
-							[
-								'tag_name'    => 'v1.0.0',
-								'zipball_url' => 'https://api.github.com/repos/test/repo/zipball/v1.0.0',
-							],
-						]
-					),
-				]
-			);
+			->andReturn( [ 'body' => json_encode( $this->release_fixture( [ 'tag_name' => 'v1.0.0' ] ) ) ] );
 
 		Functions\expect( 'wp_remote_retrieve_body' )
 			->once()
@@ -318,23 +342,12 @@ class UpdaterTest extends TestCase {
 	}
 
 	/**
-	 * Test modify_transient adds response when update available.
+	 * Test modify_transient adds response when update available, using the zip asset's URL.
 	 */
 	public function test_modify_transient_adds_update_when_available(): void {
 		Functions\expect( 'wp_remote_get' )
 			->once()
-			->andReturn(
-				[
-					'body' => json_encode(
-						[
-							[
-								'tag_name'    => 'v2.0.0',
-								'zipball_url' => 'https://api.github.com/repos/test/repo/zipball/v2.0.0',
-							],
-						]
-					),
-				]
-			);
+			->andReturn( [ 'body' => json_encode( $this->release_fixture( [ 'tag_name' => 'v2.0.0' ] ) ) ] );
 
 		Functions\expect( 'wp_remote_retrieve_body' )
 			->once()
@@ -376,6 +389,61 @@ class UpdaterTest extends TestCase {
 		$this->assertIsArray( $result->response );
 		$this->assertArrayHasKey( 'to/plugin.php', $result->response );
 		$this->assertSame( '2.0.0', $result->response['to/plugin.php']->new_version );
+		$this->assertSame(
+			'https://api.github.com/repos/test/repo/releases/assets/2',
+			$result->response['to/plugin.php']->package
+		);
+	}
+
+	/**
+	 * Test modify_transient does not offer an update when the release has no zip asset.
+	 */
+	public function test_modify_transient_ignores_release_without_zip_asset(): void {
+		Functions\expect( 'wp_remote_get' )
+			->once()
+			->andReturn(
+				[
+					'body' => json_encode(
+						[
+							[
+								'tag_name' => 'v2.0.0',
+								'assets'   => [],
+							],
+						]
+					),
+				]
+			);
+
+		Functions\expect( 'wp_remote_retrieve_body' )
+			->once()
+			->andReturnUsing(
+				function ( $response ) {
+					return $response['body'];
+				}
+			);
+
+		Functions\expect( 'is_wp_error' )
+			->once()
+			->andReturn( false );
+
+		Functions\expect( 'get_plugin_data' )
+			->once()
+			->andReturn( [ 'Name' => 'Test Plugin' ] );
+
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo'
+		);
+
+		$transient = (object) [
+			'checked' => [
+				'to/plugin.php' => '1.0.0',
+			],
+		];
+
+		$result = $updater->modify_transient( $transient );
+
+		$this->assertObjectNotHasProperty( 'response', $result );
 	}
 
 	/**
@@ -394,25 +462,12 @@ class UpdaterTest extends TestCase {
 	}
 
 	/**
-	 * Test plugin_popup returns plugin information.
+	 * Test plugin_popup returns plugin information with the zip asset as the download link.
 	 */
 	public function test_plugin_popup_returns_plugin_information(): void {
 		Functions\expect( 'wp_remote_get' )
 			->once()
-			->andReturn(
-				[
-					'body' => json_encode(
-						[
-							[
-								'tag_name'     => 'v1.5.0',
-								'zipball_url'  => 'https://api.github.com/repos/test/repo/zipball/v1.5.0',
-								'body'         => 'Release notes',
-								'published_at' => '2026-01-01',
-							],
-						]
-					),
-				]
-			);
+			->andReturn( [ 'body' => json_encode( $this->release_fixture( [ 'tag_name' => 'v1.5.0' ] ) ) ] );
 
 		Functions\expect( 'wp_remote_retrieve_body' )
 			->once()
@@ -455,43 +510,203 @@ class UpdaterTest extends TestCase {
 		$this->assertSame( 'Test Plugin', $result->name );
 		$this->assertSame( '1.5.0', $result->version );
 		$this->assertSame( 'Test plugin description', $result->short_description );
+		$this->assertSame( 'https://api.github.com/repos/test/repo/releases/assets/2', $result->download_link );
 	}
 
 	/**
-	 * Test set_header_token adds authorization header for GitHub API.
+	 * Test download_package ignores packages it is not responsible for.
 	 */
-	public function test_set_header_token_adds_authorization_header(): void {
+	public function test_download_package_ignores_other_packages(): void {
 		$updater = new Updater(
 			'/path/to/plugin.php',
 			'https://github.com/testuser/test-repo',
 			'test-token'
 		);
 
-		$parsed_args = [ 'headers' => [] ];
-		$url         = 'https://api.github.com/repos/test/repo?access_token=test-token';
+		$result = $updater->download_package( false, 'https://example.com/some-other-plugin.zip', (object) [] );
 
-		$result = $updater->set_header_token( $parsed_args, $url );
-
-		$this->assertArrayHasKey( 'headers', $result );
-		$this->assertArrayHasKey( 'Authorization', $result['headers'] );
-		$this->assertSame( 'token test-token', $result['headers']['Authorization'] );
+		$this->assertFalse( $result );
 	}
 
 	/**
-	 * Test set_header_token does not modify non-GitHub URLs.
+	 * Test download_package authenticates the API request, follows the redirect
+	 * without the token, via download_url(), and never buffers the body itself.
+	 *
+	 * Deliberately does NOT call fetch_github_repos() or seed asset_download_url
+	 * first: WordPress builds a fresh Updater for the request that actually
+	 * downloads an update (e.g. the Plugins list bulk "Update" action reads the
+	 * already-stored transient directly), so matching must work from the
+	 * package URL alone.
 	 */
-	public function test_set_header_token_ignores_non_github_urls(): void {
+	public function test_download_package_downloads_asset_without_forwarding_token_on_redirect(): void {
+		$asset_url    = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
+		$redirect_url = 'https://objects.githubusercontent.com/signed/path?X-Amz-Signature=abc';
+		$final_path   = '/tmp/ghu-final.zip';
+
+		$tmp_path = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
+
+		$calls = [];
+		Functions\expect( 'wp_safe_remote_get' )
+			->once()
+			->andReturnUsing(
+				function ( $url, $args ) use ( &$calls ) {
+					$calls[] = [
+						'url'     => $url,
+						'headers' => $args['headers'] ?? [],
+					];
+
+					return [
+						'response' => [ 'code' => 302 ],
+						'headers'  => [ 'location' => 'https://objects.githubusercontent.com/signed/path?X-Amz-Signature=abc' ],
+					];
+				}
+			);
+
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
+			function ( $response ) {
+				return $response['response']['code'];
+			}
+		);
+		Functions\when( 'wp_remote_retrieve_header' )->alias(
+			function ( $response, $header ) {
+				return $response['headers'][ $header ] ?? '';
+			}
+		);
+
+		Functions\expect( 'download_url' )
+			->once()
+			->with( $redirect_url, 300 )
+			->andReturn( $final_path );
+
 		$updater = new Updater(
 			'/path/to/plugin.php',
 			'https://github.com/testuser/test-repo',
 			'test-token'
 		);
 
-		$parsed_args = [ 'headers' => [] ];
-		$url         = 'https://example.com/api';
+		$result = $updater->download_package( false, $asset_url );
 
-		$result = $updater->set_header_token( $parsed_args, $url );
+		$this->assertSame( $final_path, $result );
+		$this->assertFileDoesNotExist( $tmp_path, 'the pre-redirect temp file is cleaned up once download_url() takes over' );
 
-		$this->assertSame( $parsed_args, $result );
+		// The authenticated request carries the token and asks for the raw asset.
+		$this->assertSame( $asset_url, $calls[0]['url'] );
+		$this->assertSame( 'token test-token', $calls[0]['headers']['Authorization'] );
+		$this->assertSame( 'application/octet-stream', $calls[0]['headers']['Accept'] );
+	}
+
+	/**
+	 * Test download_package ignores a package it does not recognize even
+	 * before any state has been populated (no reflection seeding here either).
+	 */
+	public function test_download_package_ignores_unrelated_package_without_prior_state(): void {
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo',
+			'test-token'
+		);
+
+		$result = $updater->download_package( false, 'https://downloads.wordpress.org/plugin/akismet.zip' );
+
+		$this->assertFalse( $result, 'must defer to WordPress for a package that is not this repository\'s own asset' );
+	}
+
+	/**
+	 * Test download_package returns a WP_Error when the final download fails,
+	 * without ever contacting a redirect target.
+	 */
+	public function test_download_package_returns_error_on_failed_status(): void {
+		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
+
+		$tmp_path = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
+
+		Functions\expect( 'wp_safe_remote_get' )
+			->once()
+			->andReturn( [ 'response' => [ 'code' => 404 ] ] );
+
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
+			function ( $response ) {
+				return $response['response']['code'];
+			}
+		);
+
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo'
+		);
+
+		$result = $updater->download_package( false, $asset_url );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertFileDoesNotExist( $tmp_path );
+	}
+
+	/**
+	 * Test download_package returns the underlying WP_Error without retrying
+	 * when the initial request itself fails (DNS, TLS, timeout, ...).
+	 */
+	public function test_download_package_returns_error_from_failed_request(): void {
+		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
+		$wp_error  = new \WP_Error( 'http_request_failed', 'Could not resolve host' );
+		$tmp_path  = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
+		Functions\expect( 'wp_safe_remote_get' )->once()->andReturn( $wp_error );
+		Functions\when( 'is_wp_error' )->alias(
+			function ( $thing ) {
+				return $thing instanceof \WP_Error;
+			}
+		);
+
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo'
+		);
+
+		$result = $updater->download_package( false, $asset_url );
+
+		$this->assertSame( $wp_error, $result );
+		$this->assertFileDoesNotExist( $tmp_path );
+	}
+
+	/**
+	 * Test download_package returns the temp file path when GitHub streams
+	 * the asset directly (200) instead of redirecting to storage.
+	 */
+	public function test_download_package_returns_tmp_file_on_direct_200_response(): void {
+		$asset_url = 'https://api.github.com/repos/testuser/test-repo/releases/assets/2';
+		$tmp_path  = tempnam( sys_get_temp_dir(), 'ghu_test_' );
+
+		Functions\when( 'wp_tempnam' )->justReturn( $tmp_path );
+		Functions\when( 'wp_delete_file' )->alias( 'unlink' );
+
+		Functions\expect( 'wp_safe_remote_get' )
+			->once()
+			->andReturn( [ 'response' => [ 'code' => 200 ] ] );
+
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
+			function ( $response ) {
+				return $response['response']['code'];
+			}
+		);
+
+		$updater = new Updater(
+			'/path/to/plugin.php',
+			'https://github.com/testuser/test-repo'
+		);
+
+		$result = $updater->download_package( false, $asset_url );
+
+		$this->assertSame( $tmp_path, $result );
+
+		unlink( $tmp_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- test cleanup, not plugin runtime code.
 	}
 }
